@@ -69,7 +69,7 @@ pub(crate) async fn run(s: Session) {
                 None => return,
             },
         };
-        let ours = candidates(&endpoint, paths.relay(), observed, offer.round).await;
+        let ours = candidates(&endpoint, &punch, paths.relay(), observed, offer.round).await;
         debug!(session_id, round = offer.round, ?ours, theirs = ?offer.addrs, "the host offers a direct path");
         let addrs = usable(&offer.addrs, &endpoint);
         let conn = {
@@ -165,8 +165,73 @@ async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct::{bind, canonical, tls};
+    use crate::direct::{PortMapping, bind, canonical, public_candidates, tls};
     use quinn::EndpointConfig;
+
+    /// 模拟中转看到的两端映射都不可达。只用交换的公网候选，
+    /// 控制端必须能收到被控端的打洞包，被控端必须能完成 QUIC 握手。
+    #[tokio::test]
+    async fn forwarded_candidates_work_in_both_roles() {
+        let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
+        let endpoint = |config| {
+            let reserve = std::net::UdpSocket::bind(localhost).unwrap();
+            let addr = reserve.local_addr().unwrap();
+            drop(reserve);
+            let mapping = PortMapping::new(addr.port(), None).unwrap();
+            let (socket, punch, runtime) = bind(localhost, Some(mapping)).unwrap();
+            let ep = Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(),
+                config,
+                socket,
+                runtime,
+            )
+            .unwrap();
+            let local = ep.local_addr().unwrap();
+            assert_eq!(public_candidates(&punch, addr, local), [addr]);
+            let stale = std::net::UdpSocket::bind(localhost).unwrap();
+            let observed = stale.local_addr().unwrap();
+            let advertised = public_candidates(&punch, observed, local);
+            assert_eq!(advertised, [observed, addr]);
+            (ep, punch, advertised, stale)
+        };
+        let host_cert = Cert::generate().unwrap();
+        let cert = Cert::generate().unwrap();
+        let (host, sender, theirs, _host_stale) =
+            endpoint(Some(tls::server_config(&host_cert).unwrap()));
+        let (controller, punch, ours, _controller_stale) = endpoint(None);
+        let mut listening = punch.listen(&theirs[..1]);
+        let run = async {
+            // 像实际打洞一样重发：套接字刚注册时第一次非阻塞发送可能还没就绪。
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let learned = loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        for &addr in &ours {
+                            sender.send(addr, Some(listening.token));
+                        }
+                    }
+                    addr = listening.learned.recv() => break addr,
+                }
+            };
+            assert_eq!(learned, Some(theirs[1]));
+            // 已取走学到的端口，握手只能靠通告的第二个候选成功。
+            let dial = connect(
+                &controller,
+                &cert,
+                host_cert.fingerprint,
+                &theirs,
+                &mut listening.learned,
+            );
+            let accept = async { host.accept().await.unwrap().await.unwrap() };
+            let (client, peer) = tokio::join!(dial, accept);
+            assert_eq!(canonical(client.unwrap().remote_address()), theirs[1]);
+            assert_eq!(canonical(peer.remote_address()), ours[1]);
+            assert_eq!(tls::peer_fingerprint(&peer), Some(cert.fingerprint));
+        };
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap();
+    }
 
     /// 模拟被控端连中转和连控制端时 NAT 映射到不同端口：唯一公告的端口不应答，
     /// 必须从同一个 UDP socket 读出打洞包的来源，才能用真正的 QUIC 双向认证连上。
@@ -174,7 +239,7 @@ mod tests {
     async fn connects_to_the_port_observed_on_the_punch() {
         let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
         let endpoint = |config| {
-            let (socket, punch, runtime) = bind(localhost).unwrap();
+            let (socket, punch, runtime) = bind(localhost, None).unwrap();
             let ep = Endpoint::new_with_abstract_socket(
                 EndpointConfig::default(),
                 config,

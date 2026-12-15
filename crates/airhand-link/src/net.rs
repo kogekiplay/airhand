@@ -40,12 +40,14 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
-use crate::direct::Punch;
+use crate::direct::{DirectConfig, PortMapping, Punch};
 use crate::problem::Problem;
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
 pub struct LinkConfig {
+    /// 已配置的直连 UDP 端口映射。默认两个角色都由系统选择端口。
+    pub direct: DirectConfig,
     /// 中转服务器地址 `host:port`（UDP）
     pub server: String,
     /// 怎样校验服务器的证书（见模块说明）
@@ -122,6 +124,7 @@ impl LinkConfig {
             None => Trust::FirstUse(Arc::new(MemoryTrust::default())),
         };
         Ok(Self {
+            direct: DirectConfig::default(),
             server: server.into(),
             trust,
             name: name.into(),
@@ -305,21 +308,30 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹
 type Attempt = (Endpoint, Punch, Connection, [u8; 32]);
 
+fn endpoint_for(peer: SocketAddr, mapping: Option<PortMapping>) -> Result<(Endpoint, Punch)> {
+    let (socket, punch, runtime) =
+        crate::direct::bind(peer, mapping).context("can't create a UDP socket")?;
+    let endpoint =
+        Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
+            .context("can't create a QUIC endpoint")?;
+    Ok((endpoint, punch))
+}
+
 /// 连上服务器的一个地址（QUIC + TLS）
 async fn attempt(
     addr: SocketAddr,
     sni: Arc<str>,
     expected: Option<[u8; 32]>,
     mismatch: Arc<AtomicBool>,
+    fixed: Option<(Endpoint, Punch)>,
 ) -> Result<Attempt> {
     let seen = Arc::new(Seen::default());
-    let (socket, punch, runtime) =
-        crate::direct::bind(addr).context("can't create a UDP socket")?;
-    let mut endpoint =
-        Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
-            .context("can't create a QUIC endpoint")?;
-    endpoint.set_default_client_config(client_config(expected, seen.clone())?);
-    let result = endpoint.connect(addr, &sni)?.await;
+    let (endpoint, punch) = match fixed {
+        Some(pair) => pair,
+        None => endpoint_for(addr, None)?,
+    };
+    let config = client_config(expected, seen.clone())?;
+    let result = endpoint.connect_with(config, addr, &sni)?.await;
     if seen.mismatch.load(Ordering::Relaxed) {
         mismatch.store(true, Ordering::Relaxed);
     }
@@ -340,7 +352,20 @@ async fn connect_any(
     sni: String,
     expected: Option<[u8; 32]>,
     mismatch: Arc<AtomicBool>,
+    mapping: Option<PortMapping>,
 ) -> Result<Attempt> {
+    // 同一角色的 Happy Eyeballs 尝试共用一个固定端口，证书校验结果仍按尝试隔离。
+    // 双栈不可用时，有 IPv4 地址就优先绑定 IPv4。
+    let fixed = mapping.and_then(|m| {
+        let peer = addrs.iter().find(|a| a.is_ipv4()).or_else(|| addrs.first())?;
+        match endpoint_for(*peer, Some(m)) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                warn!(port = m.local_port(), "can't bind the configured UDP port, using automatic ports without the mapping: {e:#}");
+                None
+            }
+        }
+    });
     const STAGGER: Duration = Duration::from_millis(250);
     type Attempts = JoinSet<Result<Attempt>>;
     let sni: Arc<str> = sni.into();
@@ -348,7 +373,13 @@ async fn connect_any(
     let mut tasks: Attempts = JoinSet::new();
     let mut last_err: Option<anyhow::Error> = None;
     let spawn = |tasks: &mut Attempts, addr: SocketAddr| {
-        tasks.spawn(attempt(addr, sni.clone(), expected, mismatch.clone()));
+        tasks.spawn(attempt(
+            addr,
+            sni.clone(),
+            expected,
+            mismatch.clone(),
+            fixed.clone(),
+        ));
     };
     if let Some(addr) = next.next() {
         spawn(&mut tasks, addr);
@@ -418,8 +449,15 @@ async fn handshake(
 ) -> Result<Signal> {
     let (addrs, sni) = resolve(&cfg.server).await?;
     let expected = cfg.expected();
-    let (endpoint, punch, conn, fp) =
-        connect_any(&cfg.server, addrs, sni, expected, mismatch).await?;
+    let (endpoint, punch, conn, fp) = connect_any(
+        &cfg.server,
+        addrs,
+        sni,
+        expected,
+        mismatch,
+        cfg.direct.mapping(role),
+    )
+    .await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
     let mut out = framing::encode(&hello);

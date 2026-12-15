@@ -25,7 +25,9 @@ mod socket;
 pub(crate) mod tls;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU16;
 
+use airhand_proto::Role;
 use airhand_proto::session::MAX_DIRECT_ADDRS;
 use quinn::{Connection, Endpoint};
 
@@ -34,6 +36,70 @@ pub use crate::paths::Paths;
 pub use host::{DirectHub, HostLink};
 pub use socket::Punch;
 pub(crate) use socket::bind;
+
+/// 两个角色各有一条到中转的连接，同时运行时不能抢同一个 UDP 端口。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectConfig {
+    pub host: Option<PortMapping>,
+    pub controller: Option<PortMapping>,
+}
+
+impl DirectConfig {
+    pub(crate) fn mapping(self, role: Role) -> Option<PortMapping> {
+        match role {
+            Role::Host => self.host,
+            Role::Controller => self.controller,
+            Role::Unknown(_) => None,
+        }
+    }
+}
+
+/// 管理员已设置的 UDP 转发。省略外部地址时假定公网端口与本机相同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortMapping {
+    local_port: NonZeroU16,
+    public_addr: Option<SocketAddr>,
+}
+
+impl PortMapping {
+    /// 只接受没有区域标识的单播地址。与从操作系统取得的候选一样，把 IPv4 映射地址规整成 IPv4。
+    pub fn new(port: u16, public_addr: Option<SocketAddr>) -> Option<Self> {
+        let local_port = NonZeroU16::new(port)?;
+        // canonical 会丢掉作用域，须在规整地址之前检查。
+        if matches!(public_addr, Some(SocketAddr::V6(v)) if v.scope_id() != 0) {
+            return None;
+        }
+        let public_addr = public_addr.map(canonical);
+        if let Some(addr) = public_addr
+            && (addr.port() == 0
+                || !usable_ip(addr.ip())
+                || addr.ip().is_loopback()
+                || matches!(addr.ip(), IpAddr::V4(ip) if ip.is_link_local()))
+        {
+            return None;
+        }
+        Some(Self {
+            local_port,
+            public_addr,
+        })
+    }
+
+    pub fn local_port(self) -> u16 {
+        self.local_port.get()
+    }
+
+    fn candidate(self, observed: SocketAddr, local: SocketAddr) -> Option<SocketAddr> {
+        if local.port() != self.local_port.get() {
+            return None;
+        }
+        let addr = canonical(
+            self.public_addr
+                .unwrap_or_else(|| SocketAddr::new(observed.ip(), self.local_port.get())),
+        );
+        (addr.port() != 0 && usable_ip(addr.ip()) && (addr.is_ipv4() || local.is_ipv6()))
+            .then_some(addr)
+    }
+}
 
 /// 问路由用的公网地址（[`route_ip`]：UDP 的 connect 不发包，哪个公网地址都行）
 const PUBLIC_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
@@ -46,14 +112,16 @@ const PUBLIC_V6: SocketAddr = SocketAddr::new(
 /// 中转观察到的保留 NAT 映射端口，所有本地地址用同一个 QUIC socket 的端口。
 pub(crate) async fn candidates(
     endpoint: &Endpoint,
+    punch: &Punch,
     relay: &Connection,
     observed: SocketAddr,
     round: u32,
 ) -> Vec<SocketAddr> {
-    let mut out = vec![canonical(observed)];
+    let observed = canonical(observed);
     let Ok(local) = endpoint.local_addr() else {
-        return out;
+        return vec![observed];
     };
+    let mut out = public_candidates(punch, observed, local);
     for to in [canonical(relay.remote_address()), PUBLIC_V4, PUBLIC_V6] {
         if to.is_ipv6() && local.is_ipv4() {
             continue;
@@ -67,6 +135,17 @@ pub(crate) async fn candidates(
     }
     out.truncate(MAX_DIRECT_ADDRS);
     interfaces::add(&mut out, local, round).await;
+    out
+}
+
+/// 保留中转观察到的地址，手动映射不通时仍能按原来的方式直连。
+fn public_candidates(punch: &Punch, observed: SocketAddr, local: SocketAddr) -> Vec<SocketAddr> {
+    let mut out = vec![observed];
+    if let Some(addr) = punch.mapping().and_then(|m| m.candidate(observed, local))
+        && addr != observed
+    {
+        out.push(addr);
+    }
     out
 }
 
@@ -119,6 +198,46 @@ pub(crate) fn usable(theirs: &[SocketAddr], endpoint: &Endpoint) -> Vec<SocketAd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapping_uses_the_bound_port_and_keeps_address_families_compatible() {
+        let seen = "203.0.113.1:45000".parse().unwrap();
+        let local = "0.0.0.0:42001".parse().unwrap();
+        let mapping = PortMapping::new(42001, None).unwrap();
+        assert_eq!(
+            mapping.candidate(seen, local),
+            Some("203.0.113.1:42001".parse().unwrap())
+        );
+        assert_eq!(
+            mapping.candidate(seen, "0.0.0.0:42002".parse().unwrap()),
+            None
+        );
+        let public = "[2001:db8::1]:42003".parse().unwrap();
+        let v6 = PortMapping::new(42001, Some(public)).unwrap();
+        assert_eq!(v6.candidate(seen, local), None);
+        assert_eq!(
+            v6.candidate(seen, "[::]:42001".parse().unwrap()),
+            Some(public)
+        );
+        assert!(PortMapping::new(0, None).is_none());
+        let v4 =
+            PortMapping::new(42001, Some("[::ffff:192.0.2.1]:42003".parse().unwrap())).unwrap();
+        assert_eq!(
+            v4.candidate(seen, local),
+            Some("192.0.2.1:42003".parse().unwrap())
+        );
+        for addr in [
+            "0.0.0.0:1",
+            "[::1]:80",
+            "192.0.2.1:0",
+            "224.0.0.1:42",
+            "[fe80::1%2]:10",
+            "[2001:db8::1%2]:10",
+            "[::ffff:127.0.0.1]:42",
+        ] {
+            assert!(PortMapping::new(42001, Some(addr.parse().unwrap())).is_none());
+        }
+    }
 
     #[test]
     fn mapped_addresses_are_canonical() {

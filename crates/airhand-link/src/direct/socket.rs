@@ -15,6 +15,8 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
 use tokio::sync::mpsc;
 
+use super::PortMapping;
+
 /// 不是 QUIC 包。带随机标记也只有 20 字节，短于 QUIC 无状态重置的最小长度。
 const PUNCH: [u8; 4] = [0, b'a', b'h', b'p'];
 type Token = [u8; 16];
@@ -64,6 +66,7 @@ impl Drop for Listening<'_> {
 #[derive(Debug)]
 struct PunchSocket {
     inner: Arc<dyn AsyncUdpSocket>,
+    mapping: Option<PortMapping>,
     listeners: Mutex<HashMap<Token, Listener>>,
     /// 测试用：只往这个地址发，发给别处的悄悄丢掉（模拟直连断了）
     #[cfg(feature = "test-hooks")]
@@ -141,6 +144,10 @@ impl AsyncUdpSocket for PunchSocket {
 pub struct Punch(Arc<PunchSocket>);
 
 impl Punch {
+    pub(super) fn mapping(&self) -> Option<PortMapping> {
+        self.0.mapping
+    }
+
     /// 先登记再回答候选，以免错过比握手更早到达的打洞包。
     pub(super) fn listen(&self, addrs: &[SocketAddr]) -> Listening<'_> {
         let token = rand::random();
@@ -198,19 +205,30 @@ impl Punch {
 pub(crate) type Bound = (Arc<dyn AsyncUdpSocket>, Punch, Arc<dyn Runtime>);
 
 /// 绑定一个给 quinn 用、也能打洞的 UDP socket：双栈的；开不了双栈时按 `peer`（要连的服务器）的地址族开
-pub(crate) fn bind(peer: SocketAddr) -> io::Result<Bound> {
+pub(crate) fn bind(peer: SocketAddr, mapping: Option<PortMapping>) -> io::Result<Bound> {
     let runtime =
         quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
-    let socket = crate::udp::bind((Ipv6Addr::UNSPECIFIED, 0).into(), true).or_else(|_| {
+    let port = mapping.map_or(0, PortMapping::local_port);
+    let socket = crate::udp::bind((Ipv6Addr::UNSPECIFIED, port).into(), true).or_else(|err| {
+        // 固定端口已被占用时，不在另一个地址族上抢占同一端口。
+        if port != 0
+            && matches!(
+                err.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+            )
+        {
+            return Err(err);
+        }
         let any: SocketAddr = if peer.is_ipv6() {
-            (Ipv6Addr::UNSPECIFIED, 0).into()
+            (Ipv6Addr::UNSPECIFIED, port).into()
         } else {
-            (Ipv4Addr::UNSPECIFIED, 0).into()
+            (Ipv4Addr::UNSPECIFIED, port).into()
         };
         crate::udp::bind(any, false)
     })?;
     let socket = Arc::new(PunchSocket {
         inner: runtime.wrap_udp_socket(socket)?,
+        mapping,
         listeners: Mutex::default(),
         #[cfg(feature = "test-hooks")]
         only_to: Default::default(),
@@ -225,7 +243,7 @@ mod tests {
     #[tokio::test]
     async fn only_this_rounds_tag_and_offered_ips_can_add_bounded_candidates() {
         let addr = |port| SocketAddr::from(([192, 0, 2, 1], port));
-        let (_, punch, _) = bind(addr(5000)).unwrap();
+        let (_, punch, _) = bind(addr(5000), None).unwrap();
         let expired = punch.listen(&[addr(5000)]).token;
         assert!(punch.0.listeners.lock().unwrap().is_empty());
         let mut round = punch.listen(&[addr(5000)]);
