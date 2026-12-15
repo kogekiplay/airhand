@@ -165,7 +165,7 @@ impl PrivacyPolicy {
 /// 进程启动时读到的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// 用户在网关上配置的 UDP 转发（`[direct.host]` 和 `[direct.controller]`）。
+    /// 首选接口（macOS）及每个角色的 UDP 端口转发。
     pub direct: DirectConfig,
     /// 中转服务器地址（`server`）。控制台里改了之后以 [`link`] 为准
     pub server: String,
@@ -368,7 +368,22 @@ fn direct_config(doc: &DocumentMut) -> DirectConfig {
         warn!("config.toml: same host and controller port, using automatic controller port");
         controller = None;
     }
-    DirectConfig { host, controller }
+    let interface = doc
+        .get("direct")
+        .and_then(|d| d.get("interface"))
+        .and_then(|v| match v.as_str().map(str::trim) {
+            Some("") => None,
+            Some(name) if !name.contains(char::is_control) => Some(name.to_owned()),
+            _ => {
+                warn!("config.toml: invalid direct.interface, using default routing");
+                None
+            }
+        });
+    DirectConfig {
+        interface,
+        host,
+        controller,
+    }
 }
 
 fn parse(text: &str) -> Result<Settings> {
@@ -477,14 +492,14 @@ fn new_link(server: &str, fp: &str) -> Arc<LinkConfig> {
     Arc::new(
         LinkConfig::new(server, fp, name.clone(), os.clone())
             .map(|mut l| {
-                l.direct = settings().direct;
+                l.direct = settings().direct.clone();
                 l.with_store(Arc::new(FileTrust::default()))
             })
             .unwrap_or_else(|e| {
                 // 指纹写错了：不能因此就不校验证书。用一个不可能对得上的指纹，连接时报"证书指纹不匹配"
                 error!("config.toml: invalid server_fp ({e:#}), refusing to connect");
                 LinkConfig {
-                    direct: settings().direct,
+                    direct: settings().direct.clone(),
                     server: server.to_string(),
                     trust: Trust::Pinned([0; 32]),
                     name,
@@ -1997,6 +2012,21 @@ pub(crate) mod secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_interface_is_optional_and_independent_of_port_mappings() {
+        let source = "[direct]\ninterface = '  en0  '\n[direct.controller]\nlocal_port = 4242\n";
+        let cfg = parse(source).unwrap();
+        assert_eq!(cfg.direct.interface.as_deref(), Some("en0"));
+        assert_eq!(cfg.direct.host, None);
+        assert_eq!(cfg.direct.controller, PortMapping::new(4242, None));
+        assert_eq!(parse("").unwrap().direct, DirectConfig::default());
+        for input in ["''", "'  '", "42", "true", r#""en\n0""#] {
+            let s = parse(&source.replace("'  en0  '", input)).unwrap();
+            assert_eq!(s.direct.interface, None);
+            assert_eq!(s.direct.controller, cfg.direct.controller);
+        }
+    }
 
     #[test]
     fn direct_ports_are_independent_and_bad_mappings_do_not_reset_settings() {

@@ -165,7 +165,7 @@ async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct::{PortMapping, bind, canonical, public_candidates, tls};
+    use crate::direct::{Binding, PortMapping, bind, canonical, public_candidates, tls};
     use quinn::EndpointConfig;
 
     /// 模拟中转看到的两端映射都不可达。只用交换的公网候选，
@@ -173,12 +173,20 @@ mod tests {
     #[tokio::test]
     async fn forwarded_candidates_work_in_both_roles() {
         let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
+        #[cfg(target_os = "macos")]
+        let interface = Some(crate::direct::interfaces::index("lo0").await.unwrap());
+        #[cfg(not(target_os = "macos"))]
+        let interface = None;
         let endpoint = |config| {
             let reserve = std::net::UdpSocket::bind(localhost).unwrap();
             let addr = reserve.local_addr().unwrap();
             drop(reserve);
             let mapping = PortMapping::new(addr.port(), None).unwrap();
-            let (socket, punch, runtime) = bind(localhost, Some(mapping)).unwrap();
+            let binding = Binding {
+                mapping: Some(mapping),
+                interface,
+            };
+            let (socket, punch, runtime) = bind(localhost, binding).unwrap();
             let ep = Endpoint::new_with_abstract_socket(
                 EndpointConfig::default(),
                 config,
@@ -239,7 +247,7 @@ mod tests {
     async fn connects_to_the_port_observed_on_the_punch() {
         let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
         let endpoint = |config| {
-            let (socket, punch, runtime) = bind(localhost, None).unwrap();
+            let (socket, punch, runtime) = bind(localhost, Binding::default()).unwrap();
             let ep = Endpoint::new_with_abstract_socket(
                 EndpointConfig::default(),
                 config,

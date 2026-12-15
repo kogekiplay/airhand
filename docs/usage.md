@@ -185,6 +185,17 @@ In this example, the gateway forwards external UDP port 43001 to local port 4200
 
 Airhand shares the added candidate with the authenticated peer alongside automatic candidates. It does not configure the gateway or change authentication, relay fallback or media path selection. If the port is busy or the mapping is invalid, that role uses automatic ports without announcing the mapping. If both roles specify the same local port, the host takes precedence. Remove the corresponding section and restart to return to automatic selection.
 
+### Preferred network interface on macOS
+
+If a VPN takes over the default route, you can ask Airhand to use a specific interface for both roles. Add this section before `[direct.host]` and `[direct.controller]`, or use it on its own. Replace `en0` with the interface name shown by `networksetup -listallhardwareports`, then quit and reopen Airhand.
+
+```toml
+[direct]
+interface = "en0"
+```
+
+The relay, hole punching and direct media share a UDP socket per role. This setting can send all three outside the VPN. DNS still uses the system resolver, so the relay address must be reachable on that interface. If the interface is unavailable or the relay connection fails, Airhand can retry using the system route and an automatic port without advertising the manual mapping. Certificate checks still apply. Remove `interface` and restart to use the default route again. Other platforms ignore this option.
+
 ## Uninstalling
 
 After these steps nothing of Airhand is left on the computer (except two things on macOS that the system protects and Airhand can't remove, see the end of [macOS](#macos)). The configuration file holds this computer's control code and the codes of the computers in My devices (they work like keys), so do delete it if you stop using Airhand.

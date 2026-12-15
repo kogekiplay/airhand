@@ -25,7 +25,7 @@ mod socket;
 pub(crate) mod tls;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use airhand_proto::Role;
 use airhand_proto::session::MAX_DIRECT_ADDRS;
@@ -38,19 +38,44 @@ pub use socket::Punch;
 pub(crate) use socket::bind;
 
 /// 两个角色各有一条到中转的连接，同时运行时不能抢同一个 UDP 端口。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirectConfig {
+    /// macOS：两个角色共用的首选网络接口名。每次重连重新查索引。
+    pub interface: Option<String>,
     pub host: Option<PortMapping>,
     pub controller: Option<PortMapping>,
 }
 
+/// 一个角色这次连接所用的 UDP 设置。固定端口占用时，仍在选定接口上试自动端口。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Binding {
+    pub mapping: Option<PortMapping>,
+    pub interface: Option<NonZeroU32>,
+}
+
 impl DirectConfig {
-    pub(crate) fn mapping(self, role: Role) -> Option<PortMapping> {
-        match role {
+    pub(crate) async fn binding(&self, role: Role) -> Binding {
+        let mapping = match role {
             Role::Host => self.host,
             Role::Controller => self.controller,
             Role::Unknown(_) => None,
+        };
+        let mut binding = Binding {
+            mapping,
+            interface: None,
+        };
+        if cfg!(target_os = "macos")
+            && let Some(name) = &self.interface
+        {
+            match interfaces::index(name).await {
+                Ok(index) => binding.interface = Some(index),
+                Err(e) => {
+                    tracing::warn!(interface = %name, "interface unavailable, using automatic routing and ports: {e}");
+                    return Binding::default();
+                }
+            }
         }
+        binding
     }
 }
 
@@ -122,26 +147,33 @@ pub(crate) async fn candidates(
         return vec![observed];
     };
     let mut out = public_candidates(punch, observed, local);
-    for to in [canonical(relay.remote_address()), PUBLIC_V4, PUBLIC_V6] {
-        if to.is_ipv6() && local.is_ipv4() {
-            continue;
-        }
-        if let Some(ip) = route_ip(to) {
-            let a = SocketAddr::new(ip, local.port());
-            if !out.contains(&a) {
-                out.push(a);
+    let interface = punch.binding().interface;
+    // route_ip 问的是默认路由，指定接口时只通告该接口上的本机地址。
+    if interface.is_none() {
+        for to in [canonical(relay.remote_address()), PUBLIC_V4, PUBLIC_V6] {
+            if to.is_ipv6() && local.is_ipv4() {
+                continue;
+            }
+            if let Some(ip) = route_ip(to) {
+                let a = SocketAddr::new(ip, local.port());
+                if !out.contains(&a) {
+                    out.push(a);
+                }
             }
         }
     }
     out.truncate(MAX_DIRECT_ADDRS);
-    interfaces::add(&mut out, local, round).await;
+    interfaces::add(&mut out, local, round, interface).await;
     out
 }
 
 /// 保留中转观察到的地址，手动映射不通时仍能按原来的方式直连。
 fn public_candidates(punch: &Punch, observed: SocketAddr, local: SocketAddr) -> Vec<SocketAddr> {
     let mut out = vec![observed];
-    if let Some(addr) = punch.mapping().and_then(|m| m.candidate(observed, local))
+    if let Some(addr) = punch
+        .binding()
+        .mapping
+        .and_then(|m| m.candidate(observed, local))
         && addr != observed
     {
         out.push(addr);
@@ -198,6 +230,39 @@ pub(crate) fn usable(theirs: &[SocketAddr], endpoint: &Endpoint) -> Vec<SocketAd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_missing_interface_does_not_advertise_stale_mappings_on_macos() {
+        let cfg = DirectConfig {
+            interface: Some("airhand-missing-interface".into()),
+            host: PortMapping::new(40001, None),
+            controller: PortMapping::new(40002, None),
+        };
+        for (role, port) in [(Role::Host, cfg.host), (Role::Controller, cfg.controller)] {
+            let binding = cfg.binding(role).await;
+            assert_eq!(binding.interface, None);
+            if cfg!(target_os = "macos") {
+                assert_eq!(binding.mapping, None);
+            } else {
+                assert_eq!(binding.mapping, port);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn interface_also_applies_to_automatic_ports() {
+        let cfg = DirectConfig {
+            interface: Some("lo0".into()),
+            ..Default::default()
+        };
+        let index = interfaces::index("lo0").await.unwrap();
+        for role in [Role::Host, Role::Controller] {
+            let binding = cfg.binding(role).await;
+            assert_eq!(binding.interface, Some(index));
+            assert_eq!(binding.mapping, None);
+        }
+    }
 
     #[test]
     fn mapping_uses_the_bound_port_and_keeps_address_families_compatible() {

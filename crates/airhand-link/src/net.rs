@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
-use crate::direct::{DirectConfig, PortMapping, Punch};
+use crate::direct::{Binding, DirectConfig, Punch};
 use crate::problem::Problem;
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
@@ -308,9 +308,9 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹
 type Attempt = (Endpoint, Punch, Connection, [u8; 32]);
 
-fn endpoint_for(peer: SocketAddr, mapping: Option<PortMapping>) -> Result<(Endpoint, Punch)> {
+fn endpoint_for(peer: SocketAddr, binding: Binding) -> Result<(Endpoint, Punch)> {
     let (socket, punch, runtime) =
-        crate::direct::bind(peer, mapping).context("can't create a UDP socket")?;
+        crate::direct::bind(peer, binding).context("can't create a UDP socket")?;
     let endpoint =
         Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
             .context("can't create a QUIC endpoint")?;
@@ -323,13 +323,10 @@ async fn attempt(
     sni: Arc<str>,
     expected: Option<[u8; 32]>,
     mismatch: Arc<AtomicBool>,
-    fixed: Option<(Endpoint, Punch)>,
+    endpoint: Result<(Endpoint, Punch)>,
 ) -> Result<Attempt> {
     let seen = Arc::new(Seen::default());
-    let (endpoint, punch) = match fixed {
-        Some(pair) => pair,
-        None => endpoint_for(addr, None)?,
-    };
+    let (endpoint, punch) = endpoint?;
     let config = client_config(expected, seen.clone())?;
     let result = endpoint.connect_with(config, addr, &sni)?.await;
     if seen.mismatch.load(Ordering::Relaxed) {
@@ -348,17 +345,17 @@ async fn attempt(
 /// 先连上的胜出，其余的取消
 async fn connect_any(
     server: &str,
-    addrs: Vec<SocketAddr>,
-    sni: String,
+    addrs: &[SocketAddr],
+    sni: &str,
     expected: Option<[u8; 32]>,
     mismatch: Arc<AtomicBool>,
-    mapping: Option<PortMapping>,
+    binding: Binding,
 ) -> Result<Attempt> {
     // 同一角色的 Happy Eyeballs 尝试共用一个固定端口，证书校验结果仍按尝试隔离。
     // 双栈不可用时，有 IPv4 地址就优先绑定 IPv4。
-    let fixed = mapping.and_then(|m| {
+    let fixed = binding.mapping.and_then(|m| {
         let peer = addrs.iter().find(|a| a.is_ipv4()).or_else(|| addrs.first())?;
-        match endpoint_for(*peer, Some(m)) {
+        match endpoint_for(*peer, binding) {
             Ok(pair) => Some(pair),
             Err(e) => {
                 warn!(port = m.local_port(), "can't bind the configured UDP port, using automatic ports without the mapping: {e:#}");
@@ -369,16 +366,26 @@ async fn connect_any(
     const STAGGER: Duration = Duration::from_millis(250);
     type Attempts = JoinSet<Result<Attempt>>;
     let sni: Arc<str> = sni.into();
-    let mut next = addrs.into_iter();
+    let mut next = addrs.iter().copied();
     let mut tasks: Attempts = JoinSet::new();
     let mut last_err: Option<anyhow::Error> = None;
     let spawn = |tasks: &mut Attempts, addr: SocketAddr| {
+        let endpoint = match &fixed {
+            Some(pair) => Ok(pair.clone()),
+            None => endpoint_for(
+                addr,
+                Binding {
+                    mapping: None,
+                    ..binding
+                },
+            ),
+        };
         tasks.spawn(attempt(
             addr,
             sni.clone(),
             expected,
             mismatch.clone(),
-            fixed.clone(),
+            endpoint,
         ));
     };
     if let Some(addr) = next.next() {
@@ -449,15 +456,25 @@ async fn handshake(
 ) -> Result<Signal> {
     let (addrs, sni) = resolve(&cfg.server).await?;
     let expected = cfg.expected();
-    let (endpoint, punch, conn, fp) = connect_any(
-        &cfg.server,
-        addrs,
-        sni,
-        expected,
-        mismatch,
-        cfg.direct.mapping(role),
-    )
-    .await?;
+    let binding = cfg.direct.binding(role).await;
+    let connect = |options| {
+        connect_any(
+            &cfg.server,
+            &addrs,
+            &sni,
+            expected,
+            mismatch.clone(),
+            options,
+        )
+    };
+    let (endpoint, punch, conn, fp) = match connect(binding).await {
+        // 指定的网卡可能只有局域网地址。沿默认路由重试时不再通告该网卡上的转发。
+        Err(e) if binding.interface.is_some() && !mismatch.load(Ordering::Relaxed) => {
+            warn!(interface = ?cfg.direct.interface, "can't reach relay on preferred interface, retrying with automatic routing and ports: {e:#}");
+            connect(Binding::default()).await?
+        }
+        result => result?,
+    };
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
     let mut out = framing::encode(&hello);
