@@ -77,7 +77,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
           c.cmd === "settings" || c.cmd === "virtualDisplay" ? [c.cmd, c.sid, c.settings]
           : c.cmd === "mic" ? [c.cmd, c.sid, c.enabled]
           : c.cmd === "orientExtension" ? [c.cmd, c.sid, c.landscape]
-          : c.cmd === "privacy" || c.cmd === "extend" || c.cmd === "hostMute" ? [c.cmd, c.sid, c.on]
+          : c.cmd === "privacy" || c.cmd === "extend" || c.cmd === "hostMute" || c.cmd === "viewOnly" ? [c.cmd, c.sid, c.on]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : c.cmd === "application" ? [c.cmd, c.sid, c.window]
           : [c.cmd, c.sid],
@@ -566,6 +566,46 @@ test("本地缩放的倍率限制在最小和最大一档之间，不是数的�
 
 const granted = { sid: 7, resume: [9], hostName: "host", hostOs: "Windows", hostKey: "ab".repeat(32), safety: "123-456" };
 
+test("选路偏好随握手发送，下一次重连才生效并清空上次的诊断", async () => {
+  const attempts: string[] = [];
+  const h = sessionHarness(async (_code, _resume, opts) => {
+    attempts.push(opts.route);
+    return granted;
+  });
+  const s = h.create("desktop");
+  h.store.route = "preferDirect";
+  await s.start();
+  const route = { policy: "preferDirect", state: "handshakeFailed", round: 2 };
+  h.event({ type: "stats", direct: false, route });
+  assert.equal(s.stats.direct, false);
+  assert.equal(s.stats.route, route);
+  h.store.route = "relayOnly";
+  assert.deepEqual(attempts, ["preferDirect"]);
+  h.event({ type: "closed", reason: { kind: "serverLost" }, retry: true });
+  await s.start();
+  assert.deepEqual(attempts, ["preferDirect", "relayOnly"]);
+  assert.equal(s.stats.direct, null);
+  assert.equal(s.stats.route, undefined);
+  s.dispose();
+});
+
+test("选路偏好保存在控制端，未知值回退到自动", () => {
+  const source = fs.readFileSync(new URL("../src/lib/store.ts", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
+  const prefs = new Map<string, string>();
+  const load = () => vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nstore", {
+    DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
+    localStorage: { getItem: (k: string) => prefs.get(k), setItem: (k: string, v: string) => prefs.set(k, v) },
+  });
+  assert.equal(load().get().route, "auto");
+  for (const policy of ["preferDirect", "relayOnly", "auto"]) {
+    load().setRoute(policy);
+    assert.equal(load().get().route, policy);
+  }
+  prefs.set("airhand.route", "invalid");
+  assert.equal(load().get().route, "auto");
+});
+
 test("系统快捷键默认仅全屏，窗口接管只属于当前连接，不能操作时也不占用本机快捷键", () => {
   const h = sessionHarness();
   const s = h.create("desktop");
@@ -648,6 +688,65 @@ test("仅观看：主画面、弹出窗口、快捷键、手柄、剪贴板都�
   }
   s.dispose();
   assert.deepEqual(new Set(h.calls.map(([cmd]) => cmd)), new Set(["view", "audio", "settings", "disconnect"]));
+});
+
+test("会话内切换仅观看：立即收回输入，等对方确认才恢复，不能绕过本机限制", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.create("desktop");
+  await s.start();
+  h.event({ type: "hello", hostname: "PC", os: "Windows", platform: "windows", displays: [], current: 0,
+    shown: [0], maxStreams: 1, actions: [], codecs: ["h264"] });
+  s.setInteractive(true);
+  s.setViewOnly(true);
+  assert.equal(s.viewOnly, false); // 对方还没声明支持
+  h.event({ type: "viewOnly", on: false, locked: false });
+  h.event({ type: "clipboardFiles", clip: 3, items: [] });
+  h.event({ type: "hostMute", on: true, failed: false });
+  s.setViewOnly(true);
+  assert.equal(s.viewOnly, true);
+  assert.equal(s.input.interactive, false);
+  assert.equal(s.canCaptureKeyboard, false);
+  assert.equal(s.clipboardSync, false);
+  assert.equal(s.remoteFiles, null);
+  assert.equal(s.hostMute, null);
+  s.sendText("blocked");
+  h.event({ type: "viewOnly", on: true, locked: false });
+  s.setViewOnly(false);
+  assert.equal(s.input.interactive, false);
+  h.event({ type: "viewOnly", on: false, locked: false });
+  assert.equal(s.input.interactive, true);
+  assert.equal(s.clipboardSync, true);
+  h.event({ type: "viewOnly", on: true, locked: true });
+  s.setViewOnly(false);
+  assert.equal(s.input.interactive, false);
+  assert.equal(s.sid, granted.sid);
+  assert.deepEqual(h.calls.filter(([cmd]) => cmd === "viewOnly" || cmd === "input" || cmd === "disconnect"),
+    [["viewOnly", 7, true], ["viewOnly", 7, false]]);
+  s.dispose();
+});
+
+test("以仅观看连接后可切回控制，解除本机限制本身不会恢复控制，重连沿用最后的选择", async () => {
+  const modes: boolean[] = [];
+  const h = sessionHarness(async (_code, _resume, opts) => {
+    modes.push(!!opts.viewOnly);
+    return granted;
+  });
+  const s = h.create("viewOnly");
+  await s.start();
+  h.event({ type: "hello", hostname: "PC", os: "Windows", platform: "windows", displays: [], current: 0,
+    shown: [0], maxStreams: 1, actions: [], codecs: ["h264"] });
+  h.event({ type: "viewOnly", on: true, locked: true });
+  h.event({ type: "viewOnly", on: true, locked: false });
+  assert.equal(s.canCaptureKeyboard, false);
+  s.setViewOnly(false);
+  assert.equal(s.canCaptureKeyboard, false);
+  h.event({ type: "viewOnly", on: false, locked: false });
+  assert.equal(s.canCaptureKeyboard, true);
+  h.event({ type: "closed", reason: { kind: "serverLost" }, retry: true });
+  await s.start();
+  assert.deepEqual(modes, [true, false]);
+  assert.equal(s.viewOnlyLocked, null);
+  s.dispose();
 });
 
 test("开始时的画质和要不要声音在连接选项里（对方在握手里就知道），连上之后不再另外发", async () => {

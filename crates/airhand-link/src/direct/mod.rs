@@ -7,7 +7,7 @@
 //! * 直连上对方的流和数据报由 [`crate::lanes::accept_direct`] 交给会话，和中转上来的放在一起合并（`crate::merge`）；
 //! * 本端往哪条路发由会话的 [`Paths`] 决定：直连通了接上去（控制通道每一帧、Ping / Pong / 确认两条路都发），
 //!   断了拿下来；
-//! * 候选地址两种地址族都给（[`candidates`]）：连中转的 socket 是双栈的（`socket::bind`），中转走 IPv4 时
+//! * 候选地址两种地址族都给（[`candidates`]）：同一 socket 可以通过同一中转的 A、AAAA 两个地址分别观察映射。中转走 IPv4 时
 //!   两端也能用公网 IPv6 直连：IPv6 一般没有 NAT，打洞只是让两边的防火墙放行，IPv4 打不通（对称 NAT、运营商级 NAT）时往往通；
 //! * 画面、声音走哪条路由被控端决定（[`Paths::media`]，`select` 里的规则）：它在两条路上各发探测
 //!   （`HostDatagram::Probe`），控制端从同一条路弹回来（见 [`crate::controller::HostReceiver`]）；
@@ -58,7 +58,7 @@ impl DirectConfig {
         let mapping = match role {
             Role::Host => self.host,
             Role::Controller => self.controller,
-            Role::Unknown(_) => None,
+            Role::Observe | Role::Unknown(_) => None,
         };
         let mut binding = Binding {
             mapping,
@@ -141,15 +141,23 @@ pub(crate) async fn candidates(
     relay: &Connection,
     observed: SocketAddr,
     round: u32,
-) -> Vec<SocketAddr> {
-    let observed = canonical(observed);
+) -> (Vec<SocketAddr>, u8) {
+    let mut out = vec![canonical(observed)];
+    let mut families = if out[0].is_ipv4() { 1 } else { 2 };
     let Ok(local) = endpoint.local_addr() else {
-        return vec![observed];
+        return (out, families);
     };
-    let mut out = public_candidates(punch, observed, local);
-    let interface = punch.binding().interface;
-    // route_ip 问的是默认路由，指定接口时只通告该接口上的本机地址。
-    if interface.is_none() {
+    // 两个映射都保留中转看到的端口，不让虚拟网卡或同 IP 的本地端口挤掉它们。
+    if let Some(other) = punch.mapped(endpoint).await
+        && other.is_ipv4() != out[0].is_ipv4()
+    {
+        out.push(other);
+        families = 3;
+    }
+    let binding = punch.binding();
+    add_mappings(&mut out, binding.mapping, local);
+    // 默认路由查出的源地址可能属于另一块网卡。
+    if binding.interface.is_none() {
         for to in [canonical(relay.remote_address()), PUBLIC_V4, PUBLIC_V6] {
             if to.is_ipv6() && local.is_ipv4() {
                 continue;
@@ -163,22 +171,20 @@ pub(crate) async fn candidates(
         }
     }
     out.truncate(MAX_DIRECT_ADDRS);
-    interfaces::add(&mut out, local, round, interface).await;
-    out
+    interfaces::add(&mut out, local, round, binding.interface).await;
+    (out, families)
 }
 
-/// 保留中转观察到的地址，手动映射不通时仍能按原来的方式直连。
-fn public_candidates(punch: &Punch, observed: SocketAddr, local: SocketAddr) -> Vec<SocketAddr> {
-    let mut out = vec![observed];
-    if let Some(addr) = punch
-        .binding()
-        .mapping
-        .and_then(|m| m.candidate(observed, local))
-        && addr != observed
-    {
-        out.push(addr);
+/// 两个地址族的实际观察值都排在手动候选之前。手动候选不计入诊断的观察结果。
+fn add_mappings(out: &mut Vec<SocketAddr>, mapping: Option<PortMapping>, local: SocketAddr) {
+    let Some(mapping) = mapping else { return };
+    for i in 0..out.len() {
+        if let Some(addr) = mapping.candidate(out[i], local)
+            && !out.contains(&addr)
+        {
+            out.push(addr);
+        }
     }
-    out
 }
 
 /// 往 `to` 去时本机用哪个地址：UDP 的 connect 不发包，只是选好路由。没有路由、只有链路本地地址时为 `None`
@@ -195,7 +201,7 @@ fn route_ip(to: SocketAddr) -> Option<IpAddr> {
 }
 
 /// 可用的单播地址。IPv6 链路本地地址需要接收端自己的网卡作用域，不能直接交换。
-fn usable_ip(ip: IpAddr) -> bool {
+pub(crate) fn usable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()),
         IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_multicast() || ip.is_unicast_link_local()),
@@ -262,6 +268,23 @@ mod tests {
             assert_eq!(binding.interface, Some(index));
             assert_eq!(binding.mapping, None);
         }
+    }
+
+    #[test]
+    fn forwarded_candidates_preserve_both_observations_and_deduplicate() {
+        let local = "[::]:40000".parse().unwrap();
+        let v4 = "192.0.2.1:41001".parse().unwrap();
+        let v6 = "[2001:db8::1]:41002".parse().unwrap();
+        let mapped = "[2001:db8::1]:40000".parse().unwrap();
+        let mut addrs = vec![v6, v4];
+        add_mappings(&mut addrs, PortMapping::new(40000, None), local);
+        assert_eq!(addrs, [v6, v4, mapped, "192.0.2.1:40000".parse().unwrap()]);
+
+        let mut explicit = vec![v4, v6];
+        add_mappings(&mut explicit, PortMapping::new(40000, Some(mapped)), local);
+        assert_eq!(explicit, [v4, v6, mapped]);
+        add_mappings(&mut explicit, PortMapping::new(40000, Some(v6)), local);
+        assert_eq!(explicit, [v4, v6, mapped]);
     }
 
     #[test]

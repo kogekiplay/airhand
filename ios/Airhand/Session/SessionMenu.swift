@@ -28,6 +28,16 @@ struct SessionMenu: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     header
+                    if let locked = session.viewOnlyLocked {
+                        Toggle(isOn: Binding(get: { session.viewOnly }, set: session.setViewOnly)) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(L.t("view_only"), systemImage: "eye")
+                                Text(locked ? session.viewOnlyLabel : L.t("view_only_hint"))
+                                    .font(.footnote).foregroundStyle(Theme.sub)
+                            }
+                        }
+                        .disabled(locked || session.viewOnlyPending || session.phase != .live)
+                    }
                     tiles
                     if let size = session.extensionSize, size.width != size.height, session.extensionState == .on {
                         VStack(alignment: .leading, spacing: 8) {
@@ -61,6 +71,9 @@ struct SessionMenu: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(session.hostName).font(.title3.weight(.bold)).foregroundStyle(Theme.text).lineLimit(1)
                 Text(statsLine).font(.caption).foregroundStyle(Theme.sub).lineLimit(2)
+                if let stats = session.stats, let details = routeDetails(stats) {
+                    Text(details).font(.caption).foregroundStyle(Theme.sub)
+                }
                 if let s = session.safety {
                     Label(L.t("session_safety", s), systemImage: "checkmark.shield").font(.caption2).foregroundStyle(Theme.faint)
                 }
@@ -68,6 +81,25 @@ struct SessionMenu: View {
             Spacer(minLength: 0)
         }
         .padding(.top, 8)
+    }
+
+    private func routeDetails(_ s: Stats) -> String? {
+        var parts: [String] = []
+        switch s.routeState {
+        case "waiting", "punching": parts.append(L.t("route_trying"))
+        case "punchFailed": parts.append(L.t("route_punch_failed"))
+        case "handshakeFailed": parts.append(L.t("route_handshake_failed"))
+        case "relayFaster": parts.append(L.t("route_relay_faster"))
+        case "measuring", "standby": parts.append(L.t("route_standby"))
+        case "lost": parts.append(L.t("route_lost"))
+        case "relayOnly": parts.append(L.t("route_relayOnly"))
+        case "noAnswer", "unavailable": parts.append(L.t("route_unavailable"))
+        default: break
+        }
+        if let family = s.family { parts.append("IPv\(family)") }
+        if let ms = s.directMs { parts.append(L.t("path_direct") + String(format: " %.1f ms", ms)) }
+        if let ms = s.relayMs { parts.append(L.t("path_relayed") + String(format: " %.1f ms", ms)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var statsLine: String {
